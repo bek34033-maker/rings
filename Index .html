@@ -1,0 +1,642 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Day 2 - 12 Rings Shorts Renderer</title>
+<style>
+:root{--bg:#05050a;--cy:#19ecff;--go:#ffc61a;--mg:#ff2bd6;--tx:#eaf9ff;--mut:#8aa0b5}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;background:var(--bg);color:var(--tx);font-family:Inter,"Segoe UI",system-ui,-apple-system,Roboto,Helvetica,Arial,sans-serif;overflow:hidden}
+#wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:var(--bg)}
+canvas{display:block;width:min(100vw,calc(100vh * 0.5625));width:min(100vw,calc(100dvh * 0.5625));height:auto;aspect-ratio:9/16;background:#05050a}
+body.rec{cursor:none}
+#ov{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;padding:16px;background:rgba(5,5,10,.55);backdrop-filter:blur(3px);-webkit-backdrop-filter:blur(3px)}
+#card{width:min(92vw,380px);display:flex;flex-direction:column;gap:14px;text-align:center;background:rgba(10,16,28,.82);border:1px solid rgba(25,236,255,.4);border-radius:20px;padding:24px 20px;box-shadow:0 0 40px rgba(25,236,255,.18)}
+#card h1{font-size:1.25rem;line-height:1.25;letter-spacing:.02em}
+#card h1 span{color:var(--go)}
+.sub{font-size:.86rem;line-height:1.5;color:var(--mut)}
+button,a.btn{font:inherit;cursor:pointer;border:0;border-radius:999px;padding:16px 20px;font-weight:800;letter-spacing:.06em;text-decoration:none;display:block;text-align:center}
+#startBtn{background:linear-gradient(90deg,#19ecff,#ffc61a);color:#05121a;font-size:1rem;box-shadow:0 0 26px rgba(25,236,255,.45)}
+#dl{display:none;background:var(--mg);color:#1a0214;font-size:.92rem}
+#again{display:none;background:transparent;color:var(--cy);border:1px solid rgba(25,236,255,.5);font-size:.85rem;padding:12px 18px}
+#msg{font-size:.84rem;line-height:1.5;color:var(--tx);white-space:pre-line}
+#err{display:none;background:#2a0f18;border:1px solid #ff4d6d;color:#ffc2cc;border-radius:12px;padding:10px 12px;font-size:.84rem;line-height:1.45;text-align:left}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="c" width="1080" height="1920"></canvas>
+  <div id="ov">
+    <div id="card">
+      <h1>DAY 2 &middot; <span>12 RINGS</span><br>Shorts renderer</h1>
+      <p class="sub">1080 &times; 1920 &middot; 60 FPS &middot; 23 s &middot; synthesized audio. The video downloads by itself when it finishes. Keep this tab visible while it records.</p>
+      <button id="startBtn">START &amp; RECORD VIDEO</button>
+      <div id="msg"></div>
+      <div id="err"></div>
+      <a id="dl" class="btn" download>DOWNLOAD VIDEO</a>
+      <button id="again">RECORD AGAIN</button>
+    </div>
+  </div>
+</div>
+<script>
+(function () {
+'use strict';
+
+// ===== SIM CORE START =====
+const W = 1080, H = 1920, CX = 540, CY = 980, NR = 12, RT = 10, HT = 5, TAU = Math.PI * 2;
+const GAP = 50 * Math.PI / 180;
+const CFG = {
+  dur: 23, h: 1 / 480, gravity: 1800, rest: 1.04, gain: 1.03, maxSpeed: 800, ballR: 16, maxBalls: 4,
+  minV: 110, cooldown: 0.05, seed: 106, spd: 1.3, v0: 520, ang0: -0.9
+};
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const ringR = new Float64Array(NR), ringA = new Float64Array(NR), ringW = new Float64Array(NR);
+const ringAlive = new Uint8Array(NR), breakT = new Float64Array(NR);
+for (let i = 0; i < NR; i++) ringR[i] = 140 + i * (460 - 140) / (NR - 1);
+const TRAIL = 48;
+const balls = [];
+for (let i = 0; i < 8; i++) {
+  balls.push({ alive: false, id: 0, ci: 0, x: 0, y: 0, vx: 0, vy: 0, r: CFG.ballR, lastBounce: -9, ignoreId: 0, ignoreT: 0, born: 0,
+    tx: new Float32Array(TRAIL), ty: new Float32Array(TRAIL), tn: 0, th: 0 });
+}
+const sim = { t: 0, steps: 0, cur: 0, broken: 0, bounces: 0, done: false, doneT: -1, nextId: 1, alive: 0, spawned: 0 };
+const hooks = { onBounce() {}, onBreak() {}, onFinal() {} };
+let rng = mulberry32(1);
+
+function spawnBall(x, y, vx, vy, parent) {
+  for (let i = 0; i < balls.length; i++) {
+    const b = balls[i];
+    if (!b.alive) {
+      b.alive = true; b.id = sim.nextId++; b.ci = sim.spawned++ % 4; b.r = CFG.ballR;
+      b.x = x; b.y = y; b.vx = vx; b.vy = vy; b.lastBounce = -9; b.born = sim.t; b.tn = 0; b.th = 0;
+      b.ignoreId = parent ? parent.id : 0; b.ignoreT = parent ? 0.4 : 0;
+      sim.alive++;
+      return b;
+    }
+  }
+  return null;
+}
+function resetSim() {
+  rng = mulberry32(CFG.seed);
+  sim.t = 0; sim.steps = 0; sim.cur = 0; sim.broken = 0; sim.bounces = 0; sim.done = false; sim.doneT = -1;
+  sim.nextId = 1; sim.alive = 0; sim.spawned = 0;
+  for (let i = 0; i < NR; i++) {
+    ringAlive[i] = 1; breakT[i] = -1;
+    ringA[i] = rng() * TAU;
+    ringW[i] = (i % 2 === 0 ? 1 : -1) * CFG.spd * (0.8 + 0.5 * rng());
+  }
+  for (let i = 0; i < balls.length; i++) balls[i].alive = false;
+  spawnBall(CX + 30, CY - 10, Math.cos(CFG.ang0) * CFG.v0, Math.sin(CFG.ang0) * CFG.v0, null);
+}
+// n = unit normal from the wall into free space (towards the ball)
+function wallBounce(b, nx, ny, wvx, wvy, px, py) {
+  const rvx = b.vx - wvx, rvy = b.vy - wvy;
+  const vn = rvx * nx + rvy * ny;
+  if (vn >= 0) return;
+  const ap = -vn;
+  const real = ap >= CFG.minV && sim.t - b.lastBounce >= CFG.cooldown;
+  const e = ap >= CFG.minV ? CFG.rest : 1;
+  b.vx = rvx - (1 + e) * vn * nx + wvx;
+  b.vy = rvy - (1 + e) * vn * ny + wvy;
+  if (real) {
+    b.lastBounce = sim.t; sim.bounces++;
+    b.vx *= CFG.gain; b.vy *= CFG.gain;
+    const sp = Math.sqrt(b.vx * b.vx + b.vy * b.vy);
+    if (sp > CFG.maxSpeed) { const s = CFG.maxSpeed / sp; b.vx *= s; b.vy *= s; }
+    hooks.onBounce(b, px, py, nx, ny, Math.min(sp, CFG.maxSpeed));
+  }
+}
+function breakRing(b) {
+  const i = sim.cur;
+  ringAlive[i] = 0; breakT[i] = sim.t; sim.cur = i + 1; sim.broken++;
+  const dx = b.x - CX, dy = b.y - CY, d = Math.sqrt(dx * dx + dy * dy) || 1, ux = dx / d, uy = dy / d;
+  let clone = null;
+  if (i < NR - 1 && sim.alive < CFG.maxBalls) {
+    const a = (rng() - 0.5) * 1.6, ca = Math.cos(a), sa = Math.sin(a);
+    const vx = -ux * ca + uy * sa, vy = -ux * sa - uy * ca;
+    const sp = Math.min(CFG.maxSpeed * 0.8, Math.sqrt(b.vx * b.vx + b.vy * b.vy) * 0.9 + 100);
+    clone = spawnBall(b.x - ux * CFG.ballR * 2.6, b.y - uy * CFG.ballR * 2.6, vx * sp, vy * sp, b);
+  }
+  hooks.onBreak(i, b, clone, ringR[i]);
+  if (sim.cur >= NR) {
+    sim.done = true; sim.doneT = sim.t;
+    hooks.onFinal(b.x, b.y);
+    for (let k = 0; k < balls.length; k++) balls[k].alive = false;
+    sim.alive = 0;
+  }
+}
+function ringCollide(b) {
+  const i = sim.cur, R = ringR[i], om = ringW[i], gc = ringA[i], half = GAP / 2, r = b.r;
+  let dx = b.x - CX, dy = b.y - CY, d = Math.sqrt(dx * dx + dy * dy);
+  if (d + r < R - HT - 0.0001 && d < R - HT - r) {
+    // well inside, nothing to do
+    return;
+  }
+  for (let k = 0; k < 2; k++) {
+    const a = gc + (k ? half : -half), ca = Math.cos(a), sa = Math.sin(a);
+    const px = CX + ca * R, py = CY + sa * R;
+    const ex = b.x - px, ey = b.y - py;
+    const dd = Math.sqrt(ex * ex + ey * ey), minD = r + HT;
+    if (dd < minD) {
+      let nx, ny;
+      if (dd < 1e-6) { nx = ca; ny = sa; } else { nx = ex / dd; ny = ey / dd; }
+      b.x = px + nx * minD; b.y = py + ny * minD;
+      wallBounce(b, nx, ny, -om * (py - CY), om * (px - CX), px + nx * HT, py + ny * HT);
+    }
+  }
+  dx = b.x - CX; dy = b.y - CY; d = Math.sqrt(dx * dx + dy * dy);
+  if (d < 1e-6) return;
+  const nx = dx / d, ny = dy / d;
+  let rel = Math.atan2(dy, dx) - gc;
+  rel = Math.atan2(Math.sin(rel), Math.cos(rel));
+  if (Math.abs(rel) <= half) {
+    if (d > R) breakRing(b); // ball centre has genuinely passed through the opening
+    return;
+  }
+  if (d + r > R - HT) {
+    const nd = R - HT - r;
+    b.x = CX + nx * nd; b.y = CY + ny * nd;
+    wallBounce(b, -nx, -ny, -om * ny * R, om * nx * R, CX + nx * (R - HT), CY + ny * (R - HT));
+  }
+}
+function ballBall() {
+  for (let i = 0; i < balls.length; i++) {
+    const a = balls[i]; if (!a.alive) continue;
+    for (let j = i + 1; j < balls.length; j++) {
+      const b = balls[j]; if (!b.alive) continue;
+      let dx = b.x - a.x, dy = b.y - a.y;
+      const rr = a.r + b.r, d2 = dx * dx + dy * dy;
+      if (d2 >= rr * rr) continue;
+      if ((a.ignoreT > 0 && a.ignoreId === b.id) || (b.ignoreT > 0 && b.ignoreId === a.id)) continue;
+      let d = Math.sqrt(d2);
+      if (d < 1e-4) { dx = 1; dy = 0; d = 1; }
+      const nx = dx / d, ny = dy / d, ov = rr - d;
+      a.x -= nx * ov * 0.5; a.y -= ny * ov * 0.5; b.x += nx * ov * 0.5; b.y += ny * ov * 0.5;
+      const rv = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny;
+      if (rv < 0) { const j2 = -rv; a.vx -= j2 * nx; a.vy -= j2 * ny; b.vx += j2 * nx; b.vy += j2 * ny; }
+    }
+  }
+}
+function stepSim(h) {
+  sim.t += h; sim.steps++;
+  for (let i = sim.cur; i < NR; i++) ringA[i] += ringW[i] * h;
+  if (sim.done) return;
+  const g = CFG.gravity;
+  for (let i = 0; i < balls.length; i++) {
+    const b = balls[i]; if (!b.alive) continue;
+    b.vy += g * h; b.x += b.vx * h; b.y += b.vy * h;
+    if (b.ignoreT > 0) b.ignoreT -= h;
+  }
+  ballBall();
+  const ms = CFG.maxSpeed;
+  for (let i = 0; i < balls.length; i++) {
+    const b = balls[i];
+    if (!b.alive || sim.done) continue;
+    ringCollide(b);
+    if (!b.alive) continue;
+    const sp2 = b.vx * b.vx + b.vy * b.vy;
+    if (sp2 > ms * ms) { const s = ms / Math.sqrt(sp2); b.vx *= s; b.vy *= s; }
+  }
+}
+// ===== SIM CORE END =====
+
+const DUR = CFG.dur;
+const FONT = 'Inter,"SF Pro Display","Segoe UI","Helvetica Neue",Roboto,Arial,sans-serif';
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d', { alpha: false });
+const $ = (id) => document.getElementById(id);
+const el = { ov: $('ov'), start: $('startBtn'), msg: $('msg'), err: $('err'), dl: $('dl'), again: $('again') };
+const PAL = [[255, 43, 214], [25, 236, 255], [57, 255, 106], [255, 198, 26]];
+const PAL_STR = PAL.map((c) => 'rgb(' + c[0] + ',' + c[1] + ',' + c[2] + ')');
+// ball colours: hero white-cyan, then magenta, lime, gold
+const BALL = [[190, 250, 255], PAL[0], PAL[2], PAL[3]];
+const BALL_STR = BALL.map((c) => 'rgb(' + c[0] + ',' + c[1] + ',' + c[2] + ')');
+const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+const easeOut = (p) => 1 - Math.pow(1 - p, 3);
+const rgba = (c, a) => 'rgba(' + c[0] + ',' + c[1] + ',' + c[2] + ',' + a + ')';
+const mix = (a, b, t) => [Math.round(a[0] + (b[0] - a[0]) * t), Math.round(a[1] + (b[1] - a[1]) * t), Math.round(a[2] + (b[2] - a[2]) * t)];
+const tmpC = [0, 0, 0];
+function palAt(u, out) {
+  u -= Math.floor(u);
+  const f = u * 4, i = Math.floor(f) % 4; let k = f - Math.floor(f); k = k * k * (3 - 2 * k);
+  const a = PAL[i], b = PAL[(i + 1) % 4];
+  out[0] = Math.round(a[0] + (b[0] - a[0]) * k); out[1] = Math.round(a[1] + (b[1] - a[1]) * k); out[2] = Math.round(a[2] + (b[2] - a[2]) * k);
+  return out;
+}
+function mk(w, h) { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; }
+
+// ---------------------------------------------------------------- sprites
+const bodySp = [], haloSp = [];
+BALL.forEach((c) => {
+  const S = 96, m = 48, R = 38, b = mk(S, S), g = b.getContext('2d');
+  const gr = g.createRadialGradient(m - 10, m - 12, 1, m, m, R);
+  gr.addColorStop(0, 'rgba(255,255,255,1)'); gr.addColorStop(0.45, rgba(mix(c, [255, 255, 255], 0.7), 1));
+  gr.addColorStop(0.8, rgba(c, 1)); gr.addColorStop(1, rgba(mix(c, [0, 0, 30], 0.35), 1));
+  g.fillStyle = gr; g.beginPath(); g.arc(m, m, R, 0, TAU); g.fill();
+  bodySp.push(b);
+  const h = mk(128, 128), hg = h.getContext('2d');
+  const hr = hg.createRadialGradient(64, 64, 6, 64, 64, 64);
+  hr.addColorStop(0, rgba(c, 0.75)); hr.addColorStop(0.3, rgba(c, 0.28)); hr.addColorStop(1, rgba(c, 0));
+  hg.fillStyle = hr; hg.fillRect(0, 0, 128, 128); haloSp.push(h);
+});
+const dotSp = PAL.concat([[255, 255, 255]]).map((c) => {
+  const d = mk(32, 32), g = d.getContext('2d'), r = g.createRadialGradient(16, 16, 0, 16, 16, 16);
+  r.addColorStop(0, 'rgba(255,255,255,1)'); r.addColorStop(0.3, rgba(c, 0.95)); r.addColorStop(1, rgba(c, 0));
+  g.fillStyle = r; g.fillRect(0, 0, 32, 32); return d;
+});
+const flashSp = (function () {
+  const c = mk(128, 128), g = c.getContext('2d'), r = g.createRadialGradient(64, 64, 0, 64, 64, 64);
+  r.addColorStop(0, 'rgba(255,255,255,1)'); r.addColorStop(0.25, 'rgba(220,252,255,0.6)'); r.addColorStop(1, 'rgba(25,236,255,0)');
+  g.fillStyle = r; g.fillRect(0, 0, 128, 128); return c;
+})();
+const bgSp = (function () {
+  const c = mk(256, 256), g = c.getContext('2d'), r = g.createRadialGradient(128, 128, 0, 128, 128, 128);
+  r.addColorStop(0, 'rgba(0,190,255,0.34)'); r.addColorStop(0.45, 'rgba(30,70,190,0.12)'); r.addColorStop(1, 'rgba(5,5,10,0)');
+  g.fillStyle = r; g.fillRect(0, 0, 256, 256); return c;
+})();
+
+// ---------------------------------------------------------------- quality governor
+const Q = { level: 2, trail: 46, glow: 2 };
+function applyQ() { if (Q.level >= 2) { Q.trail = 46; Q.glow = 2; } else if (Q.level === 1) { Q.trail = 24; Q.glow = 1; } else { Q.trail = 10; Q.glow = 0; } }
+let pAcc = 0, pN = 0, pCool = 0;
+function perf(dt) {
+  pAcc += dt; pN++; if (pCool > 0) pCool--;
+  if (pN >= 45) { if (pAcc / pN > 0.0215 && Q.level > 0 && pCool === 0) { Q.level--; applyQ(); pCool = 90; } pAcc = 0; pN = 0; }
+}
+
+// ---------------------------------------------------------------- effects
+const ui = { pulse: 0, shake: 0, flash: 0, cbump: 0, cele: -1, celeTimer: 0, finalDone: false };
+const PMAX = 2600;
+const P = { x: new Float32Array(PMAX), y: new Float32Array(PMAX), vx: new Float32Array(PMAX), vy: new Float32Array(PMAX), life: new Float32Array(PMAX), max: new Float32Array(PMAX), size: new Float32Array(PMAX), ci: new Uint8Array(PMAX) };
+let pHead = 0;
+function spark(x, y, a, sp, ci, size, life) {
+  const i = pHead; pHead = (pHead + 1) % PMAX;
+  P.x[i] = x; P.y[i] = y; P.vx[i] = Math.cos(a) * sp; P.vy[i] = Math.sin(a) * sp;
+  P.max[i] = P.life[i] = life; P.size[i] = size; P.ci[i] = ci;
+}
+function burst(x, y, dirx, diry, n, ci, spread, spMin, spMax) {
+  const base = Math.atan2(diry, dirx);
+  for (let k = 0; k < n; k++) spark(x, y, base + (Math.random() - 0.5) * spread, spMin + Math.random() * (spMax - spMin), ci < 0 ? (Math.random() * 5) | 0 : ci, 10 + Math.random() * 14, 0.4 + Math.random() * 0.5);
+}
+const SMAX = 700;
+const S = { x: new Float32Array(SMAX), y: new Float32Array(SMAX), vx: new Float32Array(SMAX), vy: new Float32Array(SMAX), rot: new Float32Array(SMAX), vr: new Float32Array(SMAX), len: new Float32Array(SMAX), life: new Float32Array(SMAX), max: new Float32Array(SMAX), ci: new Uint8Array(SMAX) };
+let sHead = 0;
+function shards(n, R, gapA, speedMul) {
+  for (let k = 0; k < n; k++) {
+    const i = sHead; sHead = (sHead + 1) % SMAX;
+    const a = gapA + GAP / 2 + Math.random() * (TAU - GAP);
+    const sp = (260 + Math.random() * 560) * speedMul, ta = (Math.random() - 0.5) * 300;
+    S.x[i] = CX + Math.cos(a) * R; S.y[i] = CY + Math.sin(a) * R;
+    S.vx[i] = Math.cos(a) * sp - Math.sin(a) * ta; S.vy[i] = Math.sin(a) * sp + Math.cos(a) * ta;
+    S.rot[i] = Math.random() * TAU; S.vr[i] = (Math.random() - 0.5) * 24; S.len[i] = 16 + Math.random() * 22;
+    S.max[i] = S.life[i] = 0.9 + Math.random() * 0.7; S.ci[i] = (Math.random() * 4) | 0;
+  }
+}
+const EMAX = 96, efx = [];
+for (let i = 0; i < EMAX; i++) efx.push({ a: false, k: 0, x: 0, y: 0, t: 0, d: 1, ci: 0, s: 1 });
+function addFx(k, x, y, d, ci, s) {
+  for (let i = 0; i < EMAX; i++) { const e = efx[i]; if (!e.a) { e.a = true; e.k = k; e.x = x; e.y = y; e.t = 0; e.d = d; e.ci = ci; e.s = s; return; } }
+}
+function resetFx() {
+  P.life.fill(0); S.life.fill(0); pHead = 0; sHead = 0;
+  for (let i = 0; i < EMAX; i++) efx[i].a = false;
+  ui.pulse = 0; ui.shake = 0; ui.flash = 0; ui.cbump = 0; ui.cele = -1; ui.celeTimer = 0; ui.finalDone = false;
+}
+
+// ---------------------------------------------------------------- audio
+const PENT = [0, 2, 4, 7, 9]; // C major pentatonic: C D E G A
+const audio = {
+  ctx: null, bus: null, master: null, dest: null, noise: null, voices: 0, lastChime: -1,
+  init() {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) throw new Error('Web Audio API is not supported in this browser.');
+    const c = this.ctx = new AC({ latencyHint: 'interactive' });
+    this.bus = c.createGain();
+    const lp = c.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 7000; lp.Q.value = 0.5;
+    const comp = c.createDynamicsCompressor();
+    comp.threshold.value = -16; comp.knee.value = 12; comp.ratio.value = 6; comp.attack.value = 0.003; comp.release.value = 0.2;
+    this.master = c.createGain(); this.master.gain.value = 0.8;
+    this.bus.connect(lp); lp.connect(comp); comp.connect(this.master);
+    this.master.connect(c.destination);
+    this.dest = c.createMediaStreamDestination(); // recorded audio comes from exactly the same master bus
+    this.master.connect(this.dest);
+    const len = Math.floor(c.sampleRate * 0.3), buf = c.createBuffer(1, len, c.sampleRate), d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+    this.noise = buf; this.voices = 0; this.lastChime = -1;
+  },
+  async resume() { if (this.ctx.state !== 'running') await this.ctx.resume(); },
+  freq(deg) { return 261.63 * Math.pow(2, (PENT[deg % 5] + 12 * Math.floor(deg / 5)) / 12); },
+  route(n, pan) {
+    const c = this.ctx;
+    if (c.createStereoPanner && pan !== undefined) { const p = c.createStereoPanner(); p.pan.value = clamp(pan, -0.8, 0.8); n.connect(p); p.connect(this.bus); } else n.connect(this.bus);
+  },
+  tone(f, t, dur, peak, type, pan, partial) {
+    const c = this.ctx, g = c.createGain();
+    g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(peak, t + 0.006); g.gain.exponentialRampToValueAtTime(0.0005, t + dur);
+    const o = c.createOscillator(); o.type = type; o.frequency.value = f; o.connect(g);
+    if (partial) { const o2 = c.createOscillator(); o2.type = 'sine'; o2.frequency.value = f * 2; const g2 = c.createGain(); g2.gain.value = partial; o2.connect(g2); g2.connect(g); o2.start(t); o2.stop(t + dur + 0.05); }
+    this.route(g, pan); o.start(t); o.stop(t + dur + 0.05); return o;
+  },
+  chime(speed, pan) {
+    const c = this.ctx; if (!c) return;
+    const now = c.currentTime;
+    if (this.voices >= 14 || now - this.lastChime < 0.025) return;
+    this.lastChime = now; this.voices++;
+    const deg = Math.floor(clamp((speed - 450) / (CFG.maxSpeed - 450), 0, 1) * 13.99);
+    const o = this.tone(this.freq(deg), now, 0.5, 0.11, 'sine', pan, 0.3);
+    o.onended = () => { this.voices = Math.max(0, this.voices - 1); };
+  },
+  drop(big) {
+    const c = this.ctx; if (!c) return;
+    const t = c.currentTime, o = c.createOscillator(); o.type = 'sine';
+    o.frequency.setValueAtTime(big ? 160 : 130, t); o.frequency.exponentialRampToValueAtTime(30, t + (big ? 0.9 : 0.55));
+    const g = c.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(big ? 0.55 : 0.4, t + 0.01); g.gain.exponentialRampToValueAtTime(0.0005, t + (big ? 1.0 : 0.65));
+    o.connect(g); g.connect(this.bus); o.start(t); o.stop(t + 1.1);
+  },
+  shatter(big) {
+    const c = this.ctx; if (!c) return;
+    const t = c.currentTime;
+    this.drop(big);
+    [2637, 3136, 3951, 5274, 6272].forEach((f, i) => this.tone(f * (1 + (Math.random() - 0.5) * 0.01), t + i * 0.012, 0.55 + i * 0.08, 0.04, 'sine', (i - 2) * 0.25, 0));
+    const n = c.createBufferSource(); n.buffer = this.noise;
+    const hp = c.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 3500;
+    const ng = c.createGain(); ng.gain.setValueAtTime(0.1, t); ng.gain.exponentialRampToValueAtTime(0.0005, t + 0.18);
+    n.connect(hp); hp.connect(ng); ng.connect(this.bus); n.start(t); n.stop(t + 0.25);
+  },
+  finale() {
+    const c = this.ctx; if (!c) return;
+    const t0 = c.currentTime + 0.05;
+    this.shatter(true);
+    [5, 7, 8, 10, 12, 13, 15, 17].forEach((d, i) => this.tone(this.freq(d), t0 + 0.12 + i * 0.09, 0.9, 0.09, 'triangle', (i % 2 ? 0.3 : -0.3), 0.2));
+    [10, 12, 14, 17].forEach((d) => this.tone(this.freq(d), t0 + 0.9, 1.1, 0.07, 'sine', 0, 0));
+  },
+  pop(deg) { const c = this.ctx; if (!c) return; this.tone(this.freq(deg), c.currentTime, 0.4, 0.05, 'sine', (Math.random() - 0.5) * 1.2, 0.2); },
+  begin() {
+    const c = this.ctx, t = c.currentTime;
+    this.master.gain.cancelScheduledValues(t); this.master.gain.setValueAtTime(0.8, t);
+    this.master.gain.setValueAtTime(0.8, t + DUR - 0.35); this.master.gain.linearRampToValueAtTime(0.0001, t + DUR - 0.02);
+  },
+  dispose() { try { if (this.ctx) this.ctx.close(); } catch (e) {} this.ctx = null; }
+};
+let audioLive = false;
+
+// ---------------------------------------------------------------- sim hooks
+hooks.onBounce = function (b, px, py, nx, ny, speed) {
+  burst(px, py, nx, ny, 15, b.ci === 0 ? 1 : b.ci === 1 ? 0 : b.ci === 2 ? 2 : 3, 2.2, 140, 520);
+  addFx(1, px, py, 0.18, 4, 80);
+  ui.pulse = 1; ui.shake = Math.min(7, ui.shake + 1.1);
+  if (audioLive) audio.chime(speed, (px - CX) / 500);
+};
+hooks.onBreak = function (i, b, clone, R) {
+  shards(30, R, ringA[i], 1);
+  addFx(0, CX, CY, 0.55, 0, R);
+  addFx(1, b.x, b.y, 0.4, 4, 300);
+  if (clone) addFx(2, clone.x, clone.y, 0.4, clone.ci, 120);
+  ui.flash = Math.min(0.32, ui.flash + 0.22); ui.shake = Math.min(10, ui.shake + 4); ui.pulse = 1.5; ui.cbump = 1;
+  if (audioLive) audio.shatter(false);
+};
+hooks.onFinal = function (x, y) {
+  ui.finalDone = true; ui.cele = sim.t; ui.celeTimer = 0;
+  for (let k = 0; k < balls.length; k++) { const b = balls[k]; if (b.alive) burst(b.x, b.y, 0, 0, 40, b.ci === 0 ? 1 : b.ci === 1 ? 0 : b.ci === 2 ? 2 : 3, TAU, 200, 900); }
+  for (let k = 0; k < 160; k++) spark(CX, CY, Math.random() * TAU, 200 + Math.random() * 1000, (Math.random() * 5) | 0, 12 + Math.random() * 16, 0.7 + Math.random() * 0.9);
+  shards(60, ringR[NR - 1], ringA[NR - 1], 1.5);
+  addFx(0, CX, CY, 0.9, 1, 460); addFx(0, CX, CY, 1.2, 3, 460); addFx(1, x, y, 0.6, 4, 520);
+  ui.flash = 0.5; ui.shake = 12; ui.pulse = 2; ui.cbump = 1.5;
+  if (audioLive) audio.finale();
+};
+
+// ---------------------------------------------------------------- drawing
+const ringCol = new Array(NR);
+function recordTrails() {
+  for (let i = 0; i < balls.length; i++) { const b = balls[i]; if (!b.alive) continue; b.th = (b.th + 1) % TRAIL; b.tx[b.th] = b.x; b.ty[b.th] = b.y; if (b.tn < TRAIL) b.tn++; }
+}
+function updateFx(dt, T) {
+  for (let i = 0; i < PMAX; i++) {
+    if (P.life[i] <= 0) continue;
+    P.life[i] -= dt; const dr = Math.pow(0.1, dt);
+    P.vx[i] *= dr; P.vy[i] = P.vy[i] * dr + 420 * dt; P.x[i] += P.vx[i] * dt; P.y[i] += P.vy[i] * dt;
+  }
+  for (let i = 0; i < SMAX; i++) {
+    if (S.life[i] <= 0) continue;
+    S.life[i] -= dt; S.vy[i] += 500 * dt; S.vx[i] *= Math.pow(0.4, dt); S.x[i] += S.vx[i] * dt; S.y[i] += S.vy[i] * dt; S.rot[i] += S.vr[i] * dt;
+  }
+  for (let i = 0; i < EMAX; i++) { const e = efx[i]; if (e.a) { e.t += dt; if (e.t >= e.d) e.a = false; } }
+  ui.pulse = Math.max(0, ui.pulse - dt * 3.2); ui.shake = Math.max(0, ui.shake - dt * 24);
+  ui.flash = Math.max(0, ui.flash - dt * 1.2); ui.cbump = Math.max(0, ui.cbump - dt * 3);
+  if (ui.cele >= 0 && T - ui.cele < 2.1) {
+    ui.celeTimer += dt;
+    while (ui.celeTimer >= 0.11) {
+      ui.celeTimer -= 0.11;
+      const a = Math.random() * TAU, rr = Math.sqrt(Math.random()) * 430, x = CX + Math.cos(a) * rr, y = CY + Math.sin(a) * rr;
+      burst(x, y, 0, 0, 26, -1, TAU, 150, 650); addFx(1, x, y, 0.3, 4, 150);
+      if (audioLive) audio.pop(7 + ((Math.random() * 8) | 0));
+    }
+  }
+}
+function drawBackground() {
+  ctx.globalCompositeOperation = 'source-over'; ctx.globalAlpha = 1; ctx.fillStyle = '#05050a'; ctx.fillRect(0, 0, W, H);
+  const s = 1500 * (1 + 0.1 * ui.pulse); ctx.globalAlpha = clamp(0.6 + 0.4 * ui.pulse, 0, 1);
+  ctx.drawImage(bgSp, CX - s / 2, CY - s / 2, s, s); ctx.globalAlpha = 1;
+}
+function drawRings(T) {
+  ctx.lineCap = 'round';
+  for (let i = sim.cur; i < NR; i++) {
+    palAt(i / NR + T * 0.06, tmpC); ringCol[i] = 'rgb(' + tmpC[0] + ',' + tmpC[1] + ',' + tmpC[2] + ')';
+    const R = ringR[i], a0 = ringA[i] + GAP / 2, a1 = ringA[i] + TAU - GAP / 2, act = i === sim.cur;
+    const pass = (w, al, col, comp) => { ctx.globalCompositeOperation = comp; ctx.globalAlpha = al; ctx.lineWidth = w; ctx.strokeStyle = col; ctx.beginPath(); ctx.arc(CX, CY, R, a0, a1); ctx.stroke(); };
+    if (Q.glow >= 2) pass(RT + 34, 0.06 + (act ? 0.06 : 0) + 0.04 * ui.pulse, ringCol[i], 'lighter');
+    if (Q.glow >= 1) pass(RT + 14, 0.2 + (act ? 0.12 : 0) + 0.08 * ui.pulse, ringCol[i], 'lighter');
+    pass(RT, 1, ringCol[i], 'source-over');
+    pass(3, 0.6, '#ffffff', 'source-over');
+  }
+  ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+}
+function drawTrails() {
+  ctx.globalCompositeOperation = 'lighter'; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  for (let i = 0; i < balls.length; i++) {
+    const b = balls[i]; if (!b.alive || b.tn < 2) continue;
+    const n = Math.min(b.tn, Q.trail); ctx.strokeStyle = BALL_STR[b.ci];
+    let px = b.tx[b.th], py = b.ty[b.th];
+    for (let k = 1; k < n; k++) {
+      const idx = (b.th - k + TRAIL * 2) % TRAIL, x = b.tx[idx], y = b.ty[idx], f = 1 - k / n;
+      ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(x, y);
+      ctx.lineWidth = b.r * 2.1 * f + 2; ctx.globalAlpha = 0.16 * f; ctx.stroke();
+      if (Q.glow >= 1) { ctx.lineWidth = b.r * 0.95 * f + 1; ctx.globalAlpha = 0.75 * f * f; ctx.stroke(); }
+      px = x; py = y;
+    }
+  }
+  ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+}
+function drawBalls(T) {
+  ctx.globalCompositeOperation = 'lighter'; ctx.globalAlpha = 0.9;
+  for (let i = 0; i < balls.length; i++) { const b = balls[i]; if (!b.alive) continue; const age = T - b.born, sc = age < 0.3 ? 0.4 + 0.6 * easeOut(clamp(age / 0.3, 0, 1)) : 1, hr = b.r * 3.4 * sc; ctx.drawImage(haloSp[b.ci], b.x - hr, b.y - hr, hr * 2, hr * 2); }
+  ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+  for (let i = 0; i < balls.length; i++) { const b = balls[i]; if (!b.alive) continue; const age = T - b.born, sc = age < 0.3 ? 0.4 + 0.6 * easeOut(clamp(age / 0.3, 0, 1)) : 1, r = b.r * 1.2 * sc; ctx.drawImage(bodySp[b.ci], b.x - r, b.y - r, r * 2, r * 2); }
+}
+function drawShards() {
+  ctx.globalCompositeOperation = 'lighter'; ctx.lineCap = 'round';
+  for (let i = 0; i < SMAX; i++) {
+    const l = S.life[i]; if (l <= 0) continue;
+    const p = l / S.max[i], hx = Math.cos(S.rot[i]) * S.len[i] * 0.5, hy = Math.sin(S.rot[i]) * S.len[i] * 0.5;
+    ctx.beginPath(); ctx.moveTo(S.x[i] - hx, S.y[i] - hy); ctx.lineTo(S.x[i] + hx, S.y[i] + hy);
+    ctx.strokeStyle = PAL_STR[S.ci[i]]; ctx.lineWidth = 9; ctx.globalAlpha = Math.min(1, p * 1.2) * 0.35; ctx.stroke();
+    ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 3; ctx.globalAlpha = Math.min(1, p * 1.4); ctx.stroke();
+  }
+  ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+}
+function drawParticles() {
+  ctx.globalCompositeOperation = 'lighter';
+  for (let i = 0; i < PMAX; i++) {
+    const l = P.life[i]; if (l <= 0) continue;
+    const p = l / P.max[i], s = P.size[i] * (0.4 + 0.6 * p);
+    ctx.globalAlpha = Math.min(1, p * 1.3); ctx.drawImage(dotSp[P.ci[i]], P.x[i] - s / 2, P.y[i] - s / 2, s, s);
+  }
+  ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+}
+function drawEffects() {
+  ctx.globalCompositeOperation = 'lighter';
+  for (let i = 0; i < EMAX; i++) {
+    const e = efx[i]; if (!e.a) continue;
+    const p = e.t / e.d;
+    if (e.k === 0) {
+      ctx.beginPath(); ctx.arc(CX, CY, e.s + 160 * easeOut(p), 0, TAU);
+      ctx.lineWidth = 3 + 14 * (1 - p); ctx.strokeStyle = PAL_STR[e.ci]; ctx.globalAlpha = Math.pow(1 - p, 1.5) * 0.85; ctx.stroke();
+    } else {
+      const rad = e.s * (0.5 + 0.7 * p); ctx.globalAlpha = Math.pow(1 - p, 2) * 0.95;
+      ctx.drawImage(e.k === 2 ? haloSp[e.ci] : flashSp, e.x - rad, e.y - rad, rad * 2, rad * 2);
+    }
+  }
+  ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+}
+function setFont(w, s) { ctx.font = w + ' ' + s + 'px ' + FONT; }
+function fitSize(text, w, s, maxW) { setFont(w, s); const m = ctx.measureText(text).width; return m > maxW ? Math.floor(s * maxW / m) : s; }
+function drawText(T) {
+  ctx.globalCompositeOperation = 'source-over'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  const a = easeOut(clamp(T / 0.35, 0, 1));
+  const l1 = 'DAY 2: Can 1 Ball Break 12 Rings?', s1 = fitSize(l1, 800, 52, 980);
+  setFont(800, s1); ctx.globalAlpha = a; ctx.shadowColor = 'rgba(25,236,255,0.75)'; ctx.shadowBlur = 22; ctx.fillStyle = '#ffffff'; ctx.fillText(l1, CX, 200);
+  const l2 = 'Wait for the final ring... \uD83D\uDC40\uD83D\uDC47', s2 = fitSize(l2, 800, 38, 980);
+  setFont(800, s2); const w2 = ctx.measureText(l2).width;
+  const gr = ctx.createLinearGradient(CX - w2 / 2, 0, CX + w2 / 2, 0); gr.addColorStop(0, '#ffc61a'); gr.addColorStop(0.5, '#fff0a0'); gr.addColorStop(1, '#19ecff');
+  ctx.shadowColor = 'rgba(255,198,26,0.7)'; ctx.shadowBlur = 16; ctx.fillStyle = gr; ctx.fillText(l2, CX, 265);
+  ctx.shadowBlur = 0; ctx.globalAlpha = 1;
+  const left = NR - sim.broken, t3 = 'RINGS LEFT: ' + left + ' / ' + NR, s3 = fitSize(t3, 900, 56, 900);
+  const sc = 1 + 0.12 * ui.cbump;
+  ctx.save(); ctx.translate(CX, 1660); ctx.scale(sc, sc);
+  setFont(900, s3); ctx.shadowColor = left === 0 ? 'rgba(255,198,26,0.95)' : 'rgba(25,236,255,0.95)'; ctx.shadowBlur = 24; ctx.fillStyle = left === 0 ? '#ffd84d' : '#e8fcff'; ctx.fillText(t3, 0, 0);
+  ctx.shadowBlur = 8; ctx.fillText(t3, 0, 0); ctx.restore(); ctx.shadowBlur = 0;
+  const t4 = 'Comment your Day 3 rule! \uD83D\uDCAC', s4 = fitSize(t4, 700, 34, 900);
+  setFont(700, s4); ctx.shadowColor = 'rgba(255,43,214,0.6)'; ctx.shadowBlur = 12; ctx.fillStyle = 'rgba(255,255,255,0.92)'; ctx.fillText(t4, CX, 1720);
+  ctx.shadowBlur = 0;
+}
+function render(T) {
+  ctx.globalCompositeOperation = 'source-over'; ctx.globalAlpha = 1;
+  ctx.save();
+  if (ui.shake > 0.2) ctx.translate((Math.random() - 0.5) * ui.shake, (Math.random() - 0.5) * ui.shake);
+  drawBackground(); drawRings(T); drawEffects(); drawTrails(); drawBalls(T); drawShards(); drawParticles();
+  ctx.restore();
+  if (ui.flash > 0.01) { ctx.globalAlpha = ui.flash; ctx.fillStyle = '#e4fcff'; ctx.fillRect(0, 0, W, H); ctx.globalAlpha = 1; }
+  drawText(T);
+}
+
+// ---------------------------------------------------------------- recording
+const MIMES = ['video/mp4;codecs=avc1.64002A,mp4a.40.2', 'video/mp4;codecs=avc1.4D402A,mp4a.40.2', 'video/mp4;codecs=avc1.42E02A,mp4a.40.2', 'video/mp4;codecs=avc1,mp4a.40.2', 'video/mp4;codecs=h264,aac', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'];
+function pickMime() { if (typeof MediaRecorder === 'undefined') return null; for (const m of MIMES) { try { if (MediaRecorder.isTypeSupported(m)) return m; } catch (e) {} } return ''; }
+function describe(m) {
+  const s = (m || '').toLowerCase();
+  if (s.indexOf('mp4') >= 0) return { ext: 'mp4', label: (s.indexOf('avc1') >= 0 || s.indexOf('h264') >= 0) ? 'MP4 (H.264 video + AAC audio)' : 'MP4 (codecs chosen by the browser)' };
+  return { ext: 'webm', label: 'WebM (this browser cannot record MP4, so the file is a real .webm and is not renamed)' };
+}
+function showErr(m) { el.err.style.display = 'block'; el.err.textContent = m; }
+
+let state = 'idle', raf = 0, runStart = 0, lastNow = 0, recorder = null, chunks = [], chosenMime = '', aborted = false, hiddenDuring = false, objUrl = null, lastPrev = 0, recFor = 0;
+function advance(elapsed) {
+  let n = Math.floor(elapsed * 480 + 1e-6) - sim.steps; if (n > 120) n = 120;
+  for (let i = 0; i < n; i++) stepSim(CFG.h);
+}
+function runLoop(now) {
+  if (state !== 'recording') return;
+  const elapsed = Math.max(0, (now - runStart) / 1000), dt = clamp((now - lastNow) / 1000, 0.001, 0.05); lastNow = now;
+  advance(elapsed); perf(dt);
+  recordTrails(); updateFx(dt, sim.t); render(Math.min(sim.t, DUR));
+  if (elapsed >= DUR) { finish(); return; }
+  raf = requestAnimationFrame(runLoop);
+}
+function idleLoop(now) {
+  if (state !== 'idle') return;
+  raf = requestAnimationFrame(idleLoop);
+  if (now - lastPrev < 30) return;
+  const dt = clamp((now - lastPrev) / 1000, 0.001, 0.1); lastPrev = now;
+  for (let i = 0; i < NR; i++) ringA[i] += ringW[i] * dt * 0.6;
+  updateFx(dt, 0); render(0.5);
+}
+function makeRecorder() {
+  if (typeof MediaRecorder === 'undefined') throw new Error('MediaRecorder is not supported in this browser. Use desktop Chrome, Edge or Safari 14.1+.');
+  if (!canvas.captureStream) throw new Error('canvas.captureStream() is not supported in this browser.');
+  const stream = canvas.captureStream(60), at = audio.dest.stream.getAudioTracks()[0];
+  if (at) stream.addTrack(at);
+  chosenMime = pickMime() || '';
+  const o = { videoBitsPerSecond: 14000000, audioBitsPerSecond: 192000 }; if (chosenMime) o.mimeType = chosenMime;
+  let r; try { r = new MediaRecorder(stream, o); } catch (e) { r = new MediaRecorder(stream); chosenMime = ''; }
+  chunks = []; r.ondataavailable = (ev) => { if (ev.data && ev.data.size > 0) chunks.push(ev.data); };
+  r.onerror = (ev) => { aborted = true; showErr('Recording error: ' + ((ev.error && ev.error.message) || 'unknown')); };
+  r.onstop = onStop; return r;
+}
+function showOverlay() { el.ov.style.display = 'flex'; document.body.classList.remove('rec'); }
+async function startRun() {
+  if (state !== 'idle') return;
+  el.ov.style.display = 'none'; document.body.classList.add('rec'); // hide immediately: canvas is the only thing on screen
+  el.err.style.display = 'none'; el.dl.style.display = 'none'; el.again.style.display = 'none'; el.msg.textContent = '';
+  cancelAnimationFrame(raf); aborted = false; hiddenDuring = false;
+  try { audio.init(); await audio.resume(); recorder = makeRecorder(); }
+  catch (e) { audio.dispose(); showOverlay(); showErr(e.message || String(e)); raf = requestAnimationFrame(idleLoop); return; }
+  resetSim(); resetFx(); Q.level = 2; applyQ(); pAcc = 0; pN = 0; pCool = 0; audioLive = true;
+  state = 'recording'; render(0);
+  try { recorder.start(250); }
+  catch (e) { state = 'idle'; audioLive = false; audio.dispose(); showOverlay(); showErr('Could not start recording: ' + e.message); raf = requestAnimationFrame(idleLoop); return; }
+  audio.begin(); runStart = performance.now(); lastNow = runStart; raf = requestAnimationFrame(runLoop);
+}
+function finish() {
+  recFor = (performance.now() - runStart) / 1000; audioLive = false; render(DUR); state = 'finishing';
+  setTimeout(() => audio.dispose(), 200);
+  if (recorder && recorder.state !== 'inactive') { try { recorder.stop(); } catch (e) { showOverlay(); showErr('Could not stop recorder: ' + e.message); toIdle(); } } else toIdle();
+}
+function toIdle() { state = 'idle'; resetSim(); resetFx(); lastPrev = 0; raf = requestAnimationFrame(idleLoop); }
+function onStop() {
+  const type = (recorder && recorder.mimeType) || chosenMime || (chunks[0] && chunks[0].type) || 'video/webm';
+  const blob = new Blob(chunks, { type: type }); chunks = [];
+  showOverlay();
+  if (aborted) { toIdle(); return; }
+  if (blob.size < 2000) { showErr('The recording is empty. Try desktop Chrome or Edge and keep this tab in the foreground.'); el.again.style.display = 'block'; toIdle(); return; }
+  const d = describe(type);
+  if (objUrl) URL.revokeObjectURL(objUrl);
+  objUrl = URL.createObjectURL(blob);
+  const name = 'day2-12-rings-1080x1920.' + d.ext;
+  el.dl.href = objUrl; el.dl.download = name; el.dl.textContent = 'DOWNLOAD ' + d.ext.toUpperCase() + ' (' + (blob.size / 1048576).toFixed(1) + ' MB)';
+  el.dl.style.display = 'block'; el.again.style.display = 'block'; el.start.style.display = 'none';
+  el.msg.textContent = 'Saved as ' + name + '\nFormat: ' + d.label + '\n1080 \u00d7 1920 \u00b7 60 FPS \u00b7 captured ' + recFor.toFixed(1) + ' s' + (hiddenDuring ? '\nWarning: the tab was hidden while recording, so the video may stall.' : '') + '\nIf the download did not start by itself, use the button.';
+  try { const a = document.createElement('a'); a.href = objUrl; a.download = name; document.body.appendChild(a); a.click(); document.body.removeChild(a); } catch (e) {}
+  toIdle();
+}
+el.start.addEventListener('click', startRun);
+el.again.addEventListener('click', () => { el.start.style.display = 'block'; startRun(); });
+document.addEventListener('visibilitychange', () => { if (document.hidden && state === 'recording') hiddenDuring = true; });
+
+(function init() {
+  const m = pickMime();
+  if (m === null) { el.start.disabled = true; showErr('This browser has no MediaRecorder, so video export is unavailable. Use desktop Chrome, Edge or Safari 14.1+.'); }
+  else el.msg.textContent = 'Export format in this browser: ' + describe(m || 'video/webm').label;
+  resetSim(); resetFx(); applyQ(); raf = requestAnimationFrame(idleLoop);
+})();
+})();
+</script>
+</body>
+</html>
